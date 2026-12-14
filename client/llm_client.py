@@ -1,6 +1,7 @@
+import asyncio
 from typing import Any, AsyncGenerator
 
-from openai import AsyncOpenAI, Stream
+from openai import APIConnectionError, APIError, AsyncOpenAI, RateLimitError
 
 from client.response import EventType, StreamEvent, TextDelta, TokenUsage
 
@@ -8,6 +9,7 @@ from client.response import EventType, StreamEvent, TextDelta, TokenUsage
 class LLMClient:
     def __init__(self) -> None:
         self._client: AsyncOpenAI | None = None
+        self._max_retries: int = 3
 
     # Client Connection Establish Function
     def get_client(self) -> AsyncOpenAI:
@@ -26,29 +28,61 @@ class LLMClient:
             self._client = None
 
     # Parameters messages are all the messages where they can see the all of the past messsages of the user
-    #01 chat completion
+    # 01 chat completion
     async def chat_completion(
         self, message: list[dict[str, Any]], stream: bool = True
-    ) -> AsyncGenerator[StreamEvent,None]:
+    ) -> AsyncGenerator[StreamEvent, None]:
         client = self.get_client()
 
         kwargs = {"model": "claude", "messages": message, "stream": stream}
 
-        if stream:
-            async for event in self._stream_response(client,kwargs):
-                yield event
-        else:
-            event = await self._non_stream_response(client, kwargs)
-            yield event
+        for attempt in range(self._max_retries + 1):
+            try:
+                # Stream response Type selection
+                if stream:
+                    async for event in self._stream_response(client, kwargs):
+                        yield event
+                else:
+                    event = await self._non_stream_response(client, kwargs)
+                    yield event
+
+            except RateLimitError as e:
+                if attempt < self._max_retries:
+                    # attemp -> failed
+                    # 1s -> failed 2s -> failed 4 -> failed
+                    wait_time = 2**attempt
+                    await asyncio.sleep(wait_time)
+                else:
+                    yield StreamEvent(
+                        type=EventType.ERROR, error=f"Rate Limit exceeded {e}"
+                    )
+                    return
+
+            except APIConnectionError as e:
+                if attempt < self._max_retries:
+                    # attemp -> failed
+                    # 1s -> failed 2s -> failed 4 -> failed
+                    wait_time = 2**attempt
+                    await asyncio.sleep(wait_time)
+                else:
+                    yield StreamEvent(
+                        type=EventType.ERROR, error=f"Api Connection Error {e}"
+                    )
+                    return
+
+            except APIError as e:
+                yield StreamEvent(type=EventType.ERROR, error=f"Api Error {e}")
+                return
 
         return
 
-    async def _stream_response(self, client: AsyncOpenAI,kwargs:dict[str,Any])->AsyncGenerator[StreamEvent,None]:
+    async def _stream_response(
+        self, client: AsyncOpenAI, kwargs: dict[str, Any]
+    ) -> AsyncGenerator[StreamEvent, None]:
         response = await client.chat.completions.create(**kwargs)
 
-        finished_reason:str|None = None
-        usage:TokenUsage | None = None
-
+        finished_reason: str | None = None
+        usage: TokenUsage | None = None
 
         async for chunk in response:
             if hasattr(chunk, "usage") and chunk.usage:
@@ -69,14 +103,13 @@ class LLMClient:
 
             if delta.content:
                 yield StreamEvent(
-                    type=EventType.TEXT_DELTA,
-                    text_delta=TextDelta(delta.content)
+                    type=EventType.TEXT_DELTA, text_delta=TextDelta(delta.content)
                 )
 
         yield StreamEvent(
             type=EventType.MESSAGE_COMPLETE,
             finished_reason=finished_reason,
-            usage= usage
+            usage=usage,
         )
 
     async def _non_stream_response(
